@@ -21482,7 +21482,10 @@ mod functional_zone_gate_tests {
         assert!(declared(&text, &[Zone::Graveyard]));
         assert!(!declared(&text, &[]));
         assert!(!declared(&text, &[Zone::Exile]));
-        // Synthetic second clause: the declared zones say nothing about it.
+        // Synthetic second clause: no printed card gates an enters-with line by zone and
+        // prints another "as long as". The nearest is Anger's "As long as this card is in
+        // your graveyard and you control a Mountain, creatures you control have haste."
+        // The declared zones say nothing about the second clause.
         assert!(!declared(
             &format!(
                 "{text}\nas long as you control a mountain, creatures you control have haste."
