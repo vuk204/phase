@@ -6412,9 +6412,10 @@ fn entering_object_projection(
 /// `None` when the read it already gets answers that player, so an ordinary entry clones
 /// nothing, and for the two entrants whose controller is read elsewhere:
 /// * a liminal entrant, staged under its entry controller;
-/// * a permanent spell, read under its live controller. The override on that route is the
-///   player who cast it, and CR 110.2b gives the permanent to a player who has since gained
-///   control of the spell.
+/// * a permanent spell, read as staged under its live controller. The override on that route
+///   is the player who cast it, and CR 110.2b gives the permanent to a player who has since
+///   gained control of the spell. An as-enters choice projection (`EntryProjection::proposed`)
+///   of such a spell still reads the override.
 fn stored_entrant_under_entry_controller(
     state: &GameState,
     object_id: ObjectId,
@@ -34095,8 +34096,8 @@ mod entry_projection_tests {
     /// enters under, for every way it can enter: as printed, as a copy, face down, and
     /// with an as-enters choice the projection isn't proven for. Neither the owner of a
     /// card entering under another player nor the last-known controller of the permanent
-    /// it was (CR 400.7) decides it. A permanent spell is the exception: its live
-    /// controller does (CR 110.2b).
+    /// it was (CR 400.7) decides it. A permanent spell with no as-enters choice is the
+    /// exception: its live controller does (CR 110.2b).
     #[test]
     fn stored_entrant_is_matched_under_the_player_it_enters_under() {
         use crate::game::printed_cards::intrinsic_copiable_values;
