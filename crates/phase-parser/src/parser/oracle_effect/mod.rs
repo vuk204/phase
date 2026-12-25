@@ -47445,12 +47445,18 @@ fn choose_filter_parts(text: &str) -> (&str, &str) {
     (text.trim(), "")
 }
 
+/// The card description before `"card from it"`, without its leading article.
+/// A descriptor that is only the article ("a card from it") has no body.
 fn parse_choose_filter_leading_body(input: &str) -> &str {
     type E<'a> = OracleError<'a>;
-    preceded(opt(alt((tag::<_, _, E>("a "), tag("an ")))), rest::<_, E>)
-        .parse(input.trim())
-        .map(|(_, body)| body.trim())
-        .unwrap_or(input.trim())
+    let input = input.trim();
+    alt((
+        value("", all_consuming(alt((tag::<_, _, E>("an"), tag("a"))))),
+        preceded(opt(alt((tag("a "), tag("an ")))), rest),
+    ))
+    .parse(input)
+    .map(|(_, body)| body.trim())
+    .unwrap_or(input)
 }
 
 fn trailing_bare_article_only(input: &str) -> bool {
@@ -47473,15 +47479,17 @@ fn trailing_bare_article_only(input: &str) -> bool {
 /// `parse_search_filter`, whose `search_filter_region` self-bounds at the first
 /// `". "`/`"."`, so any trailing sentence (Dread Fugue's "That player discards
 /// that card.") is naturally dropped without bracket-specific extraction.
+///
+/// CR 202.3 + CR 608.2d: with no descriptor before it, the restriction
+/// qualifies the head noun "card" that `choose_filter_parts` consumed ("a card
+/// from it with mana value 4 or greater"), so the noun is restored.
 fn combine_choose_filter_parts(filter_part: &str, suffix_part: &str) -> String {
     let filter_part = parse_choose_filter_leading_body(filter_part);
     let suffix = suffix_part.trim();
-    if suffix.is_empty() {
-        filter_part.to_string()
-    } else if filter_part.is_empty() {
-        suffix.to_string()
-    } else {
-        format!("{filter_part} {suffix}")
+    match (filter_part.is_empty(), suffix.is_empty()) {
+        (_, true) => filter_part.to_string(),
+        (true, false) => format!("card {suffix}"),
+        (false, false) => format!("{filter_part} {suffix}"),
     }
 }
 
@@ -47529,8 +47537,8 @@ fn parse_choose_filter(lower: &str, ctx: &mut ParseContext) -> TargetFilter {
     let (filter_part, suffix_part) = choose_filter_parts(after_choose);
     let combined = combine_choose_filter_parts(filter_part, suffix_part);
 
-    // Intentional: bare article "a [card]" or empty string means any card — not a parse failure
-    if combined.is_empty() || combined == "a" {
+    // Intentional: a bare "a [card]" has no restriction — any card, not a parse failure
+    if combined.is_empty() {
         return TargetFilter::Any;
     }
 
@@ -66853,9 +66861,13 @@ fn extract_effect_verb(effect: &Effect) -> Option<&'static str> {
             destination: Zone::Exile,
             ..
         } => Some("exile"),
+        // CR 608.2c: "Return target creature card from a graveyard and target creature on
+        // the battlefield to their owners' hands" (Rise) — one verb over both conjuncts;
+        // the carried-forward "return" defaults to the owner's hand, the head's own
+        // destination.
         Effect::ChangeZone {
             destination: Zone::Hand,
-            origin: Some(Zone::Battlefield),
+            origin: Some(Zone::Battlefield | Zone::Graveyard),
             ..
         } => Some("return"),
         Effect::Bounce { .. } | Effect::BounceAll { .. } => Some("return"),
