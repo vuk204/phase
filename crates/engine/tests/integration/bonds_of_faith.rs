@@ -78,10 +78,13 @@ fn base_scenario() -> GameScenario {
     scenario
 }
 
+/// Parsed with the card's MTGJSON keyword list, which is what makes "Enchant
+/// creature" a keyword line. The Aura subtype is set first so the parser sees it.
 fn add_bonds_of_faith(scenario: &mut GameScenario) -> ObjectId {
     scenario
-        .add_enchantment_to_hand_from_oracle(P0, "Bonds of Faith", BONDS_OF_FAITH)
+        .add_enchantment_to_hand_from_oracle(P0, "Bonds of Faith", "")
         .with_subtypes(vec!["Aura"])
+        .from_oracle_text_with_keywords(&["Enchant"], BONDS_OF_FAITH)
         .with_mana_cost(ManaCost::Cost {
             shards: vec![ManaCostShard::White],
             generic: 1,
