@@ -218,9 +218,9 @@ use self::subject::{
 };
 use crate::parser::oracle_ir::ast::*;
 use crate::parser::oracle_ir::context::{
-    bind_controller_phrase, BodyScope, ChainPriorPublishers, ClauseChooser, DamageRecipientBinding,
-    DemonstrativeObjectPin, PendingTrackedSet, PrintedActivationBody, PriorTriggerBodyTargets,
-    ResolvedChainRoot, TrackedSetProducer, TriggerConditionObjects,
+    bind_controller_phrase, BlockItSubject, BodyScope, ChainPriorPublishers, ClauseChooser,
+    DamageRecipientBinding, DemonstrativeObjectPin, PendingTrackedSet, PrintedActivationBody,
+    PriorTriggerBodyTargets, ResolvedChainRoot, TrackedSetProducer, TriggerConditionObjects,
 };
 pub(crate) use crate::parser::oracle_ir::context::{
     BareCardAggregateBinding, ChosenColorQualifierScope, DeclaredSlotEntry, DeclaredSlotRegistry,
@@ -38505,12 +38505,20 @@ fn lower_subject_predicate_ast_body(
                     };
                 }
             }
-            // CR 509.3c + CR 120.1: under a bare "becomes blocked" condition
-            // "it" names the blocked attacker (`ParentTarget`, pinned by
-            // `trigger_object_pronoun_ref_for_condition`). `DamageSource` has no
-            // value naming that attacker, so "it deals N damage" would be dealt
-            // by the ability's source. Fail it closed instead.
-            if subject_is_unbindable_damage_source(&subject, &clause.effect, ctx) {
+            if subject_is_blocked_attacker_damage_source(&subject, &clause.effect, ctx) {
+                // CR 509.3c + CR 608.2k + CR 120.1: "it" is the blocked attacker,
+                // which the becomes-blocked event names as its triggering source.
+                if ctx.blocking_it_subject() == BlockItSubject::EventSubject
+                    && bind_damage_clause_source(
+                        &mut clause.effect,
+                        DamageSource::TriggeringSource,
+                        ObjectScope::EventSource,
+                    )
+                {
+                    return clause;
+                }
+                // A nearer chain object competes for "it": fail closed rather than
+                // let the ability's source deal the damage.
                 return unbindable_damage_source_clause(original_clause);
             }
             // CR 608.2c: Inject the subject's target into targeted effects that were
@@ -39795,10 +39803,10 @@ fn rebind_each_target_damage_amount(effect: &mut Effect, power_scope: ObjectScop
 }
 
 /// CR 509.3c + CR 120.1: true when the damage clause's subject is the bare
-/// "becomes blocked" condition's attacker ("it"), which no `DamageSource` value
-/// can name. Typed: the trigger condition's antecedent is the blocked attacker
-/// and the subject resolved to the matching `ParentTarget` pin.
-fn subject_is_unbindable_damage_source(
+/// "becomes blocked" condition's attacker ("it"). Typed: the trigger condition's
+/// antecedent is the blocked attacker and the subject resolved to the matching
+/// `ParentTarget` pin.
+fn subject_is_blocked_attacker_damage_source(
     subject: &SubjectPhraseAst,
     effect: &Effect,
     ctx: &ParseContext,
@@ -39815,6 +39823,8 @@ fn subject_is_unbindable_damage_source(
         )
 }
 
+/// The gap for a blocked-attacker damage clause whose "it" is not positively
+/// established as the event's attacker (`ParseContext::blocking_it_subject`).
 fn unbindable_damage_source_clause(original_clause: &str) -> ParsedEffectClause {
     parsed_clause(Effect::unimplemented(
         "blocked_attacker_damage_source",

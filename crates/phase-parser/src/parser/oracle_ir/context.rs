@@ -516,8 +516,7 @@ pub enum SpellAnaphorBinding {
     EventSource,
 }
 
-/// Which object "it" names in a "for each <type> blocking it" quantity —
-/// see [`ParseContext::blocking_it_subject`].
+/// Which object "it" names in a "<type> blocking it" quantity or filter: see [`ParseContext::blocking_it_subject`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockItSubject {
     /// The ability's source object (legacy default).
@@ -1010,8 +1009,9 @@ pub struct ParseContext {
     /// CR 509.3c + CR 608.2k: what `object_pronoun_ref` names, when the pinned
     /// `TargetFilter` alone doesn't say it. `ParentTarget` is also the ordinary
     /// "it" of a spell's earlier target; under a bare "becomes blocked" trigger
-    /// condition it is the blocked attacker, which some slots (a damage source)
-    /// cannot express. Set only together with the matching pin.
+    /// condition it is the blocked attacker, which a damage source, a sacrifice and
+    /// a "blocking it" filter bind to the trigger event (see
+    /// [`Self::blocking_it_subject`]). Set only together with the matching pin.
     pub condition_object_antecedent: Option<ConditionObjectAntecedent>,
     /// CR 608.2c (rules of English — number agreement) + CR 608.2k + CR 406.6:
     /// Antecedent for bare PLURAL object pronouns ("them"/"themselves") in the
@@ -1944,8 +1944,9 @@ impl ParseContext {
         }
     }
 
-    /// CR 608.2k: which object "it" names in a "for each <type> blocking it"
-    /// quantity.
+    /// CR 608.2k: which object "it" names in a "<type> blocking it" quantity or
+    /// filter, and whether "it" as a damage source or a sacrificed object is the
+    /// becomes-blocked event's attacker.
     ///
     /// `Source` is the legacy default — self-triggers and self-effects
     /// ("Whenever this creature becomes blocked …", Gang of Elk) and every
@@ -2018,11 +2019,11 @@ impl ParseContext {
     ///
     /// The clearing FAILS OPEN, and knowingly: a reader that tests the label
     /// AND the pin together (`oracle_effect::mod`'s
-    /// `subject_is_unbindable_damage_source`) has its `BlockedAttacker` leg
+    /// `subject_is_blocked_attacker_damage_source`) has its `BlockedAttacker` leg
     /// forced false inside the span while its `ParentTarget` leg is true by
     /// construction, so a nested `ParentTarget` damage subject under a bare
-    /// "becomes blocked" trigger would lose its honest `Effect::unimplemented`
-    /// rather than gain a wrong binding. Clearing is still right — the span's
+    /// "becomes blocked" trigger would lose its binding to the blocked attacker, and
+    /// its `Effect::unimplemented` fallback. Clearing is still right — the span's
     /// pin is a DIFFERENT referent and no `ConditionObjectAntecedent` variant
     /// describes it — and the open direction is unreachable today, because that
     /// reader also requires the subject itself to be `ParentTarget`, which a
@@ -2264,6 +2265,17 @@ mod tests {
             token_ctx.blocking_it_subject(),
             BlockItSubject::Source,
             "nearer chain object keeps legacy"
+        );
+
+        // An earlier instruction that carries a `ParentTarget` is a nearer antecedent.
+        let parent_ctx = ParseContext {
+            parent_target_available: true,
+            ..event_ctx.clone()
+        };
+        assert_eq!(
+            parent_ctx.blocking_it_subject(),
+            BlockItSubject::Source,
+            "an available parent target keeps legacy"
         );
     }
 
