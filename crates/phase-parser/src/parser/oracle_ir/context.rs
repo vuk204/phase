@@ -802,6 +802,9 @@ pub enum ResolvedChainRoot {
 pub enum ConditionObjectAntecedent {
     /// CR 509.3c: the attacker of a bare "<creature> becomes blocked" condition.
     BlockedAttacker,
+    /// The same attacker, read from the body of a delayed trigger (CR 603.7),
+    /// whose own event does not name it.
+    CreatingBlockedAttacker,
 }
 
 /// CR 608.2k: which grammatical positions `ParseContext::object_pronoun_ref`
@@ -1919,6 +1922,10 @@ impl ParseContext {
     /// that requires `SourceOnly` (the kinds-census pronoun gate) fail closed
     /// in the body. In place rather than a clone: the delayed body is parsed on
     /// the chunk's own context, whose other state that chunk keeps.
+    ///
+    /// CR 509.3c + CR 608.2k: a blocked attacker stays the antecedent of "it" but
+    /// is relabelled, not cleared: a damage clause must see both that "it" is not
+    /// the ability's source and that the body's own event does not name it.
     pub fn enter_delayed_trigger_body(&mut self) {
         self.instructed_entry_controller = None;
         self.life_gain_player = None;
@@ -1930,6 +1937,10 @@ impl ParseContext {
             Some(DemonstrativeObjectPin::EventManaValue(_))
         ) {
             self.demonstrative_object_ref = None;
+        }
+        if self.condition_object_antecedent == Some(ConditionObjectAntecedent::BlockedAttacker) {
+            self.condition_object_antecedent =
+                Some(ConditionObjectAntecedent::CreatingBlockedAttacker);
         }
     }
 
@@ -1946,7 +1957,8 @@ impl ParseContext {
 
     /// CR 608.2k: which object "it" names in a "<type> blocking it" quantity or
     /// filter, and whether "it" as a damage source or a sacrificed object is the
-    /// becomes-blocked event's attacker.
+    /// becomes-blocked event's attacker. In a delayed body that event is the
+    /// creating trigger's, not the body's own (`CreatingBlockedAttacker`).
     ///
     /// `Source` is the legacy default — self-triggers and self-effects
     /// ("Whenever this creature becomes blocked …", Gang of Elk) and every
@@ -1965,7 +1977,16 @@ impl ParseContext {
             // CR 509.3c: a bare "<creature> becomes blocked" condition with a
             // non-self subject (self, "becomes blocked by", and fused heads
             // are excluded at the stamp site — no trigger-mode check needed).
-            self.condition_object_antecedent == Some(ConditionObjectAntecedent::BlockedAttacker)
+            // A delayed body's `CreatingBlockedAttacker` is the same attacker
+            // (CR 603.7); a reader that needs the body's own event to name it
+            // tests the label itself.
+            matches!(
+                self.condition_object_antecedent,
+                Some(
+                    ConditionObjectAntecedent::BlockedAttacker
+                        | ConditionObjectAntecedent::CreatingBlockedAttacker
+                )
+            )
             // The anaphor authority pinned "it" to the ParentTarget anaphor …
             && self.object_pronoun_ref == Some(TargetFilter::ParentTarget)
             // … which no announced target backs (those stay on the legacy
@@ -2019,7 +2040,7 @@ impl ParseContext {
     ///
     /// The clearing FAILS OPEN, and knowingly: a reader that tests the label
     /// AND the pin together (`oracle_effect::mod`'s
-    /// `subject_is_blocked_attacker_damage_source`) has its `BlockedAttacker` leg
+    /// `subject_is_blocked_attacker_damage_source`) has its blocked-attacker leg
     /// forced false inside the span while its `ParentTarget` leg is true by
     /// construction, so a nested `ParentTarget` damage subject under a bare
     /// "becomes blocked" trigger would lose its binding to the blocked attacker, and
@@ -2277,6 +2298,25 @@ mod tests {
             BlockItSubject::Source,
             "an available parent target keeps legacy"
         );
+
+        // CR 603.7: in a delayed body "it" is still the attacker, under the label
+        // that says the body's own event does not name it. Re-entry keeps both.
+        let mut delayed_ctx = event_ctx.clone();
+        for _ in 0..2 {
+            delayed_ctx.enter_delayed_trigger_body();
+            assert_eq!(
+                delayed_ctx.condition_object_antecedent,
+                Some(ConditionObjectAntecedent::CreatingBlockedAttacker),
+            );
+            assert_eq!(
+                delayed_ctx.object_pronoun_ref,
+                Some(TargetFilter::ParentTarget)
+            );
+            assert_eq!(
+                delayed_ctx.blocking_it_subject(),
+                BlockItSubject::EventSubject
+            );
+        }
     }
 
     #[test]

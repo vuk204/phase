@@ -688,6 +688,54 @@ fn synthetic_delayed_blocked_attacker_damage_source_binds_the_attacker() {
     assert_eq!(*body.effect, blocked_attacker_pings_defending_player());
 }
 
+/// CR 603.7 + CR 120.1: a phase-delayed body under a bare "becomes blocked"
+/// trigger fires on a later event that does not name the attacker, so "it deals
+/// N damage" stays an honest gap rather than damage dealt by the Equipment.
+/// Synthetic: no printed card has this shape. The nearest is Sawtooth Ogre, whose
+/// "at end of combat" damage names the Ogre itself.
+#[test]
+fn synthetic_phase_delayed_blocked_attacker_damage_source_fails_closed() {
+    for oracle in [
+        "Whenever equipped creature becomes blocked, at end of combat, it deals 1 damage to defending player.",
+        "Whenever equipped creature becomes blocked, it deals 1 damage to defending player at end of combat.",
+    ] {
+        let json = printed_trigger_json(
+            oracle,
+            "Phase Delayed Probe",
+            &["Artifact"],
+            &["Equipment"],
+        );
+        assert!(json.contains("\"BecomesBlocked\""), "{oracle}: {json}");
+        assert!(json.contains("\"CreateDelayedTrigger\""), "{oracle}: {json}");
+        assert!(
+            json.contains("\"blocked_attacker_damage_source\""),
+            "{oracle}: {json}"
+        );
+        assert!(!json.contains("\"DealDamage\""), "{oracle}: {json}");
+    }
+}
+
+/// CR 109.5 + CR 701.21a: "sacrifice it at end of combat" tells you, not the
+/// attacker's controller at that time, to sacrifice the blocked attacker.
+/// `TriggeringSource` keeps you as the instructed player; `ParentTarget` would let
+/// a new controller sacrifice it. Synthetic: no printed card has this shape; the
+/// nearest is Ib Halfheart, whose "sacrifice it" is not delayed.
+#[test]
+fn synthetic_phase_delayed_blocked_attacker_sacrifice_is_yours() {
+    let json = printed_trigger_json(
+        "Whenever another Goblin you control becomes blocked, sacrifice it at end of combat.",
+        "Phase Delayed Sacrifice Probe",
+        &["Creature"],
+        &["Goblin"],
+    );
+    assert!(json.contains("\"BecomesBlocked\""), "{json}");
+    assert!(json.contains("\"CreateDelayedTrigger\""), "{json}");
+    assert!(
+        json.contains("\"type\":\"Sacrifice\",\"target\":{\"type\":\"TriggeringSource\"}"),
+        "{json}"
+    );
+}
+
 /// D7 controls under the same bare "becomes blocked" condition: a self
 /// source (Close Quarters' enchantment), a self subject, and an explicitly
 /// targeted source all stay supported.

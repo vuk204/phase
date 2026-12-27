@@ -7,7 +7,8 @@
 //! Raptor, Arc Spitter).
 //!
 //! Every card is printed, built from its verbatim Oracle text (MTGJSON), and
-//! every step after the board setup runs through public actions.
+//! every step after the board setup runs through public actions, except that mana
+//! is added to the pool directly (`pay`).
 
 use engine::game::combat::AttackTarget;
 use engine::game::effects::attach::attach_to;

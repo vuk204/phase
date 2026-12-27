@@ -13378,10 +13378,10 @@ pub(crate) fn defending_player_in_attack_event(
 ///
 /// # Precedence
 ///
-/// Under a becomes-blocked event, the `Current` reading first answers with the
-/// blocked attacker's defending player (`blocked_attacker_defender`): the ability
-/// refers to that attacking creature (CR 508.5, individually per CR 508.5a), so it
-/// outranks the asker's own attack. The steps below follow.
+/// Under an `AttackerBecameBlocked` event, the `Current` reading first answers
+/// with the blocked attacker's defending player (`blocked_attacker_defender`): the
+/// ability refers to that attacking creature (CR 508.5, individually per
+/// CR 508.5a), so it outranks the asker's own attack. The steps below follow.
 ///
 /// 1. The asker's current defending player (`current_attacker_defender`: while
 ///    it is the exact live attacker, its live one, else the one recorded when
