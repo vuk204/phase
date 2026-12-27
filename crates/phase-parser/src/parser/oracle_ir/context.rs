@@ -1978,8 +1978,10 @@ impl ParseContext {
             // non-self subject (self, "becomes blocked by", and fused heads
             // are excluded at the stamp site — no trigger-mode check needed).
             // A delayed body's `CreatingBlockedAttacker` is the same attacker
-            // (CR 603.7); a reader that needs the body's own event to name it
-            // tests the label itself.
+            // (CR 603.7). The damage-source reader also tests the label. A
+            // "blocking it" clause doesn't: it still binds `EventParentTarget`,
+            // which a phase-delayed body's own event does not name. No printed
+            // card has that clause; the nearest is The Wretched, which names itself.
             matches!(
                 self.condition_object_antecedent,
                 Some(
