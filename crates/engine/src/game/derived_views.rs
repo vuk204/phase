@@ -1038,7 +1038,22 @@ pub enum MoveDestination {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
+pub enum SearchedCard {
+    BasicLand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
 pub enum ChoiceQuestion {
+    /// CR 701.23a: what the player may search for, regardless of what they can find.
+    SearchLibrary {
+        library: PlayerRef,
+        find: Option<SearchedCard>,
+    },
+    /// CR 702.62a: offer the exiled card when its last time counter is removed.
+    CastWithoutPaying {
+        card: VisibleCard,
+    },
     /// CR 400.6: identify the proposed move between zones.
     MoveCard {
         card: VisibleCard,
@@ -1100,6 +1115,14 @@ pub struct FixedDamageInstruction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ChoiceOutcomeLabel {
+    SearchLibrary {
+        library: PlayerRef,
+    },
+    DontSearch,
+    /// CR 702.62a: cast the card or leave it in exile.
+    CastWithoutPaying {
+        answer: AutoMayChoice,
+    },
     /// CR 603.5: choose whether to perform the move as the trigger resolves.
     MoveCard {
         answer: AutoMayChoice,
@@ -1272,7 +1295,9 @@ fn choice_default(
     outcomes: &[ChoiceOutcomeView; 2],
 ) -> Option<AutoMayChoice> {
     match question {
-        ChoiceQuestion::MoveCard { .. }
+        ChoiceQuestion::SearchLibrary { .. }
+        | ChoiceQuestion::CastWithoutPaying { .. }
+        | ChoiceQuestion::MoveCard { .. }
         | ChoiceQuestion::PayResolutionMana { .. }
         | ChoiceQuestion::ChooseCastingCost { .. }
         | ChoiceQuestion::PayKeywordCost { .. }
@@ -2308,7 +2333,7 @@ fn own_graveyard_target(target: &TargetFilter) -> bool {
 
 // CR 120.1: a player can be the recipient of damage. Stack resolution
 // stamps that recipient as scoped_player even on an unscoped instruction.
-fn unscoped_return(
+fn unscoped_trigger(
     state: &GameState,
     head: &crate::types::ability::ResolvedAbility,
     event: &GameEvent,
@@ -2342,12 +2367,34 @@ fn unscoped_return(
         && head.scoped_player == Some(*player)
 }
 
-fn isolated_move_root(
+fn isolated_optional_trigger(
     state: &GameState,
-    head: &crate::types::ability::ResolvedAbility,
+    frame: &crate::types::resolution::OptionalEffectFrame,
     trigger: &crate::types::ability::TriggerDefinition,
 ) -> bool {
     use super::engine_resolution_choices;
+    let head = &frame.ability;
+    let (Some(event), Some(context), Some(definition)) = (
+        frame.trigger_event.as_ref(),
+        head.trigger_source.as_ref(),
+        head.trigger_definition_ref.as_ref(),
+    ) else {
+        return false;
+    };
+    let captured = context.identity.reference;
+    if frame.replacement_action.is_some()
+        || frame.return_result_occurrence.is_some()
+        || frame.completed_look.get().is_some()
+        || (!frame.trigger_events.is_empty()
+            && frame.trigger_events.as_slice() != std::slice::from_ref(event))
+        || frame.trigger_match_count.is_some_and(|n| n != 1)
+        || captured.object_id != head.source_id
+        || definition.source != captured
+        || head.delayed_origin.is_some()
+        || !unscoped_trigger(state, head, event)
+    {
+        return false;
+    }
     let Some(root) = trigger.execute.as_deref() else {
         return false;
     };
@@ -2378,6 +2425,116 @@ fn isolated_move_root(
         && head.multi_target.is_none()
         && !head.optional_targeting
         && state.ability_continuation_at_top_or_parent().is_none()
+}
+
+// CR 702.62a: the choice belongs to the last-counter trigger, even though
+// the card no longer needs to have any time counters at resolution.
+fn suspended_cast(
+    state: &GameState,
+    filtered: &GameState,
+    frame: &crate::types::resolution::OptionalEffectFrame,
+    source: &ChoiceSourceView,
+) -> Option<ChoiceQuestion> {
+    use crate::types::ability::{CardPlayMode, CastFromZoneDriver};
+    let head = &frame.ability;
+    let id = head.source_id;
+    let trigger = head.triggered_definition()?;
+    let captured = head.trigger_source.as_ref()?.identity;
+    let root = trigger.execute.as_deref()?;
+    let Effect::CastFromZone {
+        target: _,
+        without_paying_mana_cost: _,
+        mode: CardPlayMode::Cast,
+        cast_transformed: false,
+        alt_ability_cost: None,
+        constraint: None,
+        duration: None,
+        driver: CastFromZoneDriver::DuringResolution,
+        mana_spend_permission: None,
+        additional_cost: None,
+        cast_cost_modifier: None,
+    } = &head.effect
+    else {
+        return None;
+    };
+    if !crate::database::synthesis::is_suspend_last_counter_trigger(trigger)
+        || !isolated_optional_trigger(state, frame, trigger)
+        || !super::players::is_alive(state, head.controller)
+        || trigger.condition.is_some()
+        || trigger.unless_pay.is_some()
+        || root.repeat_for.is_some()
+        || root.repeat_until.is_some()
+        || root.optional_for.is_some()
+        || root.unless_pay.is_some()
+        || !root.mode_abilities.is_empty()
+        || root.target_chooser.is_some()
+        || !root.target_constraints.is_empty()
+        || !root.target_selection_mode.is_chosen()
+        || !matches!(frame.trigger_event.as_ref(), Some(GameEvent::CounterRemoved {
+            object_id, counter_type: CounterType::Time, zone: Some(Zone::Exile), count: 1.., ..
+        }) if *object_id == id)
+        || head
+            .source_incarnation
+            .is_some_and(|n| n != captured.reference.incarnation)
+        || !head.self_ref_is_current(state)
+        || !head.target_constraints.is_empty()
+        || !head.chosen_target_slots.slots().is_empty()
+        || !head.declared_player_target_slots.is_empty()
+        || !(head.targets.is_empty() || head.targets == [TargetRef::Object(id)])
+        || head
+            .target_incarnations
+            .iter()
+            .chain(head.target_pins.iter().flatten())
+            .any(|pin| *pin != captured.reference)
+        || source.object_id != Some(id)
+        || source.name.trim().is_empty()
+    {
+        return None;
+    }
+
+    for view in [state, filtered] {
+        let WaitingFor::OptionalEffectChoice {
+            player,
+            source_id,
+            decision_subject_id: Some(subject),
+            ..
+        } = &view.waiting_for
+        else {
+            return None;
+        };
+        let object = view.objects.get(&id)?;
+        // CR 707.10 + CR 707.10b: A copy keeps the same source, but its
+        // controller can choose to cast a card another player owns.
+        // CR 800.4a: That card leaves the game with its owner.
+        if *player != head.controller
+            || *source_id != id
+            || *subject != id
+            || object.id != id
+            || object.incarnation != captured.reference.incarnation
+            || !super::players::is_alive(state, object.owner)
+            || object.zone != Zone::Exile
+            || !view.exile.contains(&id)
+            || !object.is_represented_by_a_card()
+            || object.face_down
+            || object.name != source.name
+            || object.card_types.core_types.contains(&CoreType::Land)
+            || object.transformed
+            || object.modal_back_face
+        {
+            return None;
+        }
+    }
+    // CR 702.62a + CR 701.18b: suspend says "play", so the card is named only if casting
+    // this face is the one legal way to play it.
+    if !super::effects::cast_from_zone::free_play_only_casts_showing_face(state, head, id) {
+        return None;
+    }
+    Some(ChoiceQuestion::CastWithoutPaying {
+        card: VisibleCard {
+            object_id: id,
+            name: source.name.clone(),
+        },
+    })
 }
 
 /// CR 603.5: the optional instruction is decided at resolution.
@@ -2423,18 +2580,8 @@ fn graveyard_return(
         // other player, and announces its choice.
         || head.controller != *asked
         || !players::is_alive(state, *asked)
-        || frame.replacement_action.is_some()
-        || frame.return_result_occurrence.is_some()
-        || frame.completed_look.get().is_some()
-        || (!frame.trigger_events.is_empty()
-            && frame.trigger_events.as_slice() != std::slice::from_ref(event))
-        || frame.trigger_match_count.is_some_and(|n| n != 1)
-        || captured.object_id != head.source_id
-        || head.trigger_definition_ref.as_ref()?.source != captured
         || matches!(trigger.mode, TriggerMode::Unknown(_))
-        || head.delayed_origin.is_some()
-        || !unscoped_return(state, head, event)
-        || !isolated_move_root(state, head, trigger)
+        || !isolated_optional_trigger(state, frame, trigger)
     {
         return None;
     }
@@ -2552,6 +2699,91 @@ fn damaged_player_return(
         ) == Some(TargetRef::Player(owner))
 }
 
+/// CR 701.23a + CR 603.5: the library the asked player may search, when this answer
+/// decides whether they search it at all.
+fn library_search(
+    state: &GameState,
+    filtered: &GameState,
+    ability: &crate::types::ability::ResolvedAbility,
+    viewer: PlayerId,
+) -> Option<(PlayerRef, Option<SearchedCard>)> {
+    use crate::types::ability::{FilterProp, SearchSelectionConstraint, TypeFilter};
+    use crate::types::card_type::Supertype;
+    let Effect::SearchLibrary {
+        source_zones,
+        filter,
+        count,
+        target_player,
+        selection_constraint,
+        split,
+        ..
+    } = &ability.effect
+    else {
+        return None;
+    };
+    let (searcher, owner) =
+        super::effects::search_library::offered_search_participants(state, ability)?;
+    if !ability.optional
+        || ability.player_scope.is_some()
+        || ability.repeat_for.is_some()
+        || ability.repeat_until.is_some()
+        || source_zones.as_slice() != [Zone::Library]
+        || state.shared_zone_holder(Zone::Library).is_some()
+        || searcher != owner
+        || !super::players::is_alive(state, searcher)
+    {
+        return None;
+    }
+    for wait in [&filtered.waiting_for, &state.waiting_for] {
+        if !matches!(wait, WaitingFor::OptionalEffectChoice {
+            player, source_id, decision_subject_id: None, description: Some(text), ..
+        } if *player == searcher && *source_id == ability.source_id && !text.trim().is_empty())
+        {
+            return None;
+        }
+    }
+    // CR 701.23h: a later instruction can add a card to a search already underway.
+    match (target_player, &ability.optional_player) {
+        (
+            Some(TargetFilter::ParentTargetController),
+            Some(TargetFilter::ParentTargetController),
+        ) if !super::effects::bound_to_a_player_by_an_instruction(ability) => {}
+        (None | Some(TargetFilter::Player), None) => {
+            let context = ability.trigger_source.as_ref()?;
+            let captured = context.identity.reference;
+            let root = ability.triggered_definition()?.execute.as_deref()?;
+            // CR 114.4: a nested emblem trigger has its own command-zone definition.
+            if matches!(context.source_read(state), TriggerSourceRead::ExactLive(obj) if obj.is_emblem)
+                || captured.object_id != ability.source_id
+                || ability.trigger_definition_ref.as_ref()?.source != captured
+                || !root.optional
+                || *root.effect != ability.effect
+                || root.optional_player.is_some()
+                || root.player_scope.is_some()
+                || root.repeat_for.is_some()
+                || root.repeat_until.is_some()
+                || root.condition.is_some()
+                || ability.condition.is_some()
+                || split.is_some()
+                || ability.controller != searcher
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let basic = positive_fixed(count) == Some(1)
+        && matches!(selection_constraint, SearchSelectionConstraint::None)
+        && split.is_none()
+        && matches!(filter, TargetFilter::Typed(t) if t.controller.is_none()
+            && t.type_filters == [TypeFilter::Land]
+            && t.properties == [FilterProp::HasSupertype { value: Supertype::Basic }]);
+    Some((
+        PlayerRef::relative(owner, viewer),
+        basic.then_some(SearchedCard::BasicLand),
+    ))
+}
+
 fn typed_choice(
     state: &GameState,
     filtered: &GameState,
@@ -2564,6 +2796,33 @@ fn typed_choice(
     use ChoiceOutcomeLabel as Label;
     let ability = &frame.ability;
     match &ability.effect {
+        Effect::SearchLibrary { .. } => {
+            let (library, find) = library_search(state, filtered, ability, viewer)?;
+            Some((
+                ChoiceQuestion::SearchLibrary { library, find },
+                neutral_outcomes(
+                    remember,
+                    Label::SearchLibrary { library },
+                    Label::AlwaysAccept,
+                    Label::DontSearch,
+                    Label::AlwaysDecline,
+                ),
+            ))
+        }
+        Effect::CastFromZone { .. } => Some((
+            suspended_cast(state, filtered, frame, source?)?,
+            neutral_outcomes(
+                remember,
+                Label::CastWithoutPaying {
+                    answer: AutoMayChoice::Accept,
+                },
+                Label::AlwaysAccept,
+                Label::CastWithoutPaying {
+                    answer: AutoMayChoice::Decline,
+                },
+                Label::AlwaysDecline,
+            ),
+        )),
         Effect::ChangeZone { .. } => Some((
             graveyard_return(state, filtered, frame, viewer)?,
             neutral_outcomes(
@@ -2730,6 +2989,8 @@ pub struct OwnTouchView {
 pub struct DerivedViews {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice_presentation: Option<ChoicePresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_source: Option<ChoiceSourceView>,
     /// Where the viewer's next pass leads. Serialized as an explicit `null` when
     /// the engine withholds it, so a display can tell "withheld" apart from an
     /// older writer that never carried the field.
@@ -3503,6 +3764,7 @@ fn private_library_pile_display(
         | WaitingFor::ChooseAnnouncingOpponent { .. }
         | WaitingFor::ClashCardPlacement { .. }
         | WaitingFor::PhysicalContest { .. }
+        | WaitingFor::AuctionBid { .. }
         | WaitingFor::VoteChoice { .. }
         | WaitingFor::SeparatePilesChooseOpponent { .. }
         | WaitingFor::SecretAgendaChoice { .. }
@@ -5552,9 +5814,10 @@ pub fn derive_filtered_views(
     // of a beginning-of-game ability prompt (CR 103.6), so the turn owner is read
     // from the pre-filter state or a viewer would see it before the first turn.
     views.turn = turn_view(authoritative_state);
-    views.choice_presentation = viewer
-        .filter(|seat| Some(*seat) == views.unique_authorized_submitter)
-        .and_then(|seat| choice_presentation(authoritative_state, filtered_state, seat));
+    if let Some(seat) = viewer.filter(|seat| Some(*seat) == views.unique_authorized_submitter) {
+        views.choice_presentation = choice_presentation(authoritative_state, filtered_state, seat);
+        views.choice_source = choice_source(authoritative_state, filtered_state);
+    }
     views.departed_copy_order_details =
         departed_copy_order_details(authoritative_state, filtered_state, viewer);
     // CR 400.2: deck composition includes hidden library and hand information.
@@ -6572,7 +6835,8 @@ fn stack_source_token_image_ref(state: &GameState, entry: &StackEntry) -> Option
 /// A stack row's source label and printing from its selected, viewer-filtered authority.
 /// Ordinary printing follows the disclosed name. An emblem keeps its label but uses only
 /// the creator provenance already delivered in that emblem's `emblem_source`.
-struct StackRowSource {
+struct StackRowSource<'a> {
+    live: Option<&'a GameObject>,
     name: String,
     printing: DisplayOnly<Option<SharedPrinting>>,
     printed_ref: Option<PrintedCardRef>,
@@ -6604,8 +6868,244 @@ pub(super) fn live_source_printed_ref(object: &GameObject) -> Option<&PrintedCar
     }
 }
 
-fn stack_row_source(state: &GameState, entry: &StackEntry) -> StackRowSource {
-    let live = state.objects.get(&entry.source_id);
+fn choice_source(state: &GameState, filtered: &GameState) -> Option<ChoiceSourceView> {
+    let entry = filtered.resolving_stack_entry.as_ref()?;
+    let asking = match &state.waiting_for {
+        WaitingFor::DiscardChoice { source_id, .. }
+        | WaitingFor::EffectZoneChoice { source_id, .. }
+        | WaitingFor::ChooseFromZoneChoice { source_id, .. } => *source_id,
+        WaitingFor::DigChoice { source_id, .. } => (*source_id)?,
+        // CR 701.23i: the scoped search owns each participant's selection.
+        WaitingFor::SearchChoice { player, .. } => {
+            use crate::types::game_state::ScopedLibrarySearchPhase::{
+                CollectAcceptance, CollectSelections, Delivering,
+            };
+            let scoped = state.pending_scoped_library_search.as_ref();
+            match scoped.map(|search| (&search.phase, search.ability.source_id)) {
+                Some((CollectSelections { current_player, .. }, source))
+                    if *current_player == Some(*player) =>
+                {
+                    source
+                }
+                // Any other search parks the continuation that takes its cards.
+                Some((
+                    CollectSelections { .. } | CollectAcceptance { .. } | Delivering { .. },
+                    _,
+                ))
+                | None => state.active_ability_continuation()?.chain.source_id,
+            }
+        }
+        WaitingFor::RevealChoice {
+            pending_mana_ability: None,
+            ..
+        } => state.active_ability_continuation()?.chain.source_id,
+        WaitingFor::RevealChoice {
+            pending_mana_ability: Some(_),
+            ..
+        }
+        | WaitingFor::Priority { .. }
+        | WaitingFor::ResolveAllConsent { .. }
+        | WaitingFor::ResolveAllReady { .. }
+        | WaitingFor::MeldPairChoice { .. }
+        | WaitingFor::MeldAttackTargetChoice { .. }
+        | WaitingFor::EntryAttackTargetChoice { .. }
+        | WaitingFor::EntryBlockingAttackerChoice { .. }
+        | WaitingFor::MulliganDecision { .. }
+        | WaitingFor::OpeningHandBottomCards { .. }
+        | WaitingFor::ManaPayment { .. }
+        | WaitingFor::ManaSourceSelection { .. }
+        | WaitingFor::AssistChoosePlayer { .. }
+        | WaitingFor::AssistPayment { .. }
+        | WaitingFor::ChooseXValue { .. }
+        | WaitingFor::TargetSelection { .. }
+        | WaitingFor::DeclareAttackers { .. }
+        | WaitingFor::DeclareBlockers { .. }
+        | WaitingFor::UntapChoice { .. }
+        | WaitingFor::ChooseUntapSubset { .. }
+        | WaitingFor::ExertChoice { .. }
+        | WaitingFor::EnlistChoice { .. }
+        | WaitingFor::GameOver { .. }
+        | WaitingFor::ReplacementChoice { .. }
+        | WaitingFor::ReplacementDecisionOrder { .. }
+        | WaitingFor::EntryControllerChoice { .. }
+        | WaitingFor::OrderTriggers { .. }
+        | WaitingFor::CopyTargetChoice { .. }
+        | WaitingFor::ExploreChoice { .. }
+        | WaitingFor::ReturnAsAuraTarget { .. }
+        | WaitingFor::ChooseTokenHost { .. }
+        | WaitingFor::EquipTarget { .. }
+        | WaitingFor::CrewVehicle { .. }
+        | WaitingFor::StationTarget { .. }
+        | WaitingFor::SaddleMount { .. }
+        | WaitingFor::LibraryTopArrangement { .. }
+        | WaitingFor::ScryChoice { .. }
+        | WaitingFor::RippleRevealChoice { .. }
+        | WaitingFor::RippleBottomOrder { .. }
+        | WaitingFor::RevealUntilBottomOrder { .. }
+        | WaitingFor::DigBottomOrder { .. }
+        | WaitingFor::ArrangePlanarDeckTopChoice { .. }
+        | WaitingFor::RedistributeLifeTotals { .. }
+        | WaitingFor::CoinFlipKeepChoice { .. }
+        | WaitingFor::DieKeepChoice { .. }
+        | WaitingFor::DigRestSplitChoice { .. }
+        | WaitingFor::SurveilChoice { .. }
+        | WaitingFor::SearchPartitionChoice { .. }
+        | WaitingFor::OutsideGameChoice { .. }
+        | WaitingFor::BeholdChoice { .. }
+        | WaitingFor::EmpowerJaceChoice { .. }
+        | WaitingFor::MemberOrderChoice { .. }
+        | WaitingFor::ChooseOneOfBranch { .. }
+        | WaitingFor::ConniveDiscard { .. }
+        | WaitingFor::HeroEventChoice { .. }
+        | WaitingFor::DrawnThisTurnTopdeckChoice { .. }
+        | WaitingFor::LearnChoice { .. }
+        | WaitingFor::ManifestDreadChoice { .. }
+        | WaitingFor::TriggerTargetSelection { .. }
+        | WaitingFor::BetweenGamesSideboard { .. }
+        | WaitingFor::BetweenGamesChoosePlayDraw { .. }
+        | WaitingFor::ChooseStartingPlayer { .. }
+        | WaitingFor::ChooseDrawStepOrder { .. }
+        | WaitingFor::NamedChoice { .. }
+        | WaitingFor::OpponentGuess { .. }
+        | WaitingFor::SpellbookDraft { .. }
+        | WaitingFor::DamageSourceChoice { .. }
+        | WaitingFor::ModeChoice { .. }
+        | WaitingFor::DiscardToHandSize { .. }
+        | WaitingFor::OptionalCostChoice { .. }
+        | WaitingFor::ChooseGiftRecipient { .. }
+        | WaitingFor::SpliceOffer { .. }
+        | WaitingFor::DefilerPayment { .. }
+        | WaitingFor::OrderCostReductions { .. }
+        | WaitingFor::CastOffer { .. }
+        | WaitingFor::ModalFaceChoice { .. }
+        | WaitingFor::AlternativeCastChoice { .. }
+        | WaitingFor::MutateMergeChoice { .. }
+        | WaitingFor::CipherEncodeChoice { .. }
+        | WaitingFor::CastingVariantChoice { .. }
+        | WaitingFor::ChoosePermanentTypeSlot { .. }
+        | WaitingFor::MultiTargetSelection { .. }
+        | WaitingFor::AbilityModeChoice { .. }
+        | WaitingFor::OptionalEffectChoice { .. }
+        | WaitingFor::ResolutionOptionalPaymentChoice { .. }
+        | WaitingFor::PairChoice { .. }
+        | WaitingFor::TributeChoice { .. }
+        | WaitingFor::MiracleReveal { .. }
+        | WaitingFor::OpponentMayChoice { .. }
+        | WaitingFor::LoopShortcut { .. }
+        | WaitingFor::RespondToShortcut { .. }
+        | WaitingFor::PrecastCopyShortcutOffer { .. }
+        | WaitingFor::RespondToPrecastCopyShortcut { .. }
+        | WaitingFor::UnlessPayment { .. }
+        | WaitingFor::UnlessPaymentChooseCost { .. }
+        | WaitingFor::WardDiscardChoice { .. }
+        | WaitingFor::UnlessBlightChoice { .. }
+        | WaitingFor::WardSacrificeChoice { .. }
+        | WaitingFor::UnlessBounceChoice { .. }
+        | WaitingFor::ChooseRingBearer { .. }
+        | WaitingFor::ChooseRoomDoor { .. }
+        | WaitingFor::ChooseDungeon { .. }
+        | WaitingFor::ChooseDungeonRoom { .. }
+        | WaitingFor::SpecializeColor { .. }
+        | WaitingFor::PayCost { .. }
+        | WaitingFor::ActivationCostOneOfChoice { .. }
+        | WaitingFor::CostTypeChoice { .. }
+        | WaitingFor::BlightChoice { .. }
+        | WaitingFor::PayManaAbilityMana { .. }
+        | WaitingFor::ManaAbilityManaPayment { .. }
+        | WaitingFor::ChooseManaColor { .. }
+        | WaitingFor::CollectEvidenceChoice { .. }
+        | WaitingFor::HarmonizeTapChoice { .. }
+        | WaitingFor::RevealUntilKeptChoice { .. }
+        | WaitingFor::RepeatDecision { .. }
+        | WaitingFor::TopOrBottomChoice { .. }
+        | WaitingFor::PopulateChoice { .. }
+        | WaitingFor::ClashChooseOpponent { .. }
+        | WaitingFor::ChooseFromZoneOpponentChooser { .. }
+        | WaitingFor::ChooseAnnouncingOpponent { .. }
+        | WaitingFor::ClashCardPlacement { .. }
+        | WaitingFor::PhysicalContest { .. }
+        | WaitingFor::AuctionBid { .. }
+        | WaitingFor::VoteChoice { .. }
+        | WaitingFor::SeparatePilesChooseOpponent { .. }
+        | WaitingFor::SeparatePilesPartition { .. }
+        | WaitingFor::SeparatePilesChoice { .. }
+        | WaitingFor::SecretAgendaChoice { .. }
+        | WaitingFor::CompanionReveal { .. }
+        | WaitingFor::ChooseLegend { .. }
+        | WaitingFor::CommanderZoneChoice { .. }
+        | WaitingFor::BattleProtectorChoice { .. }
+        | WaitingFor::ProliferateChoice { .. }
+        | WaitingFor::TimeTravelChoice { .. }
+        | WaitingFor::ChooseObjectsSelection { .. }
+        | WaitingFor::CategoryChoice { .. }
+        | WaitingFor::EachPlayerCopyChosenSelection { .. }
+        | WaitingFor::KeepWithinTotalPowerChoice { .. }
+        | WaitingFor::KeepExactPermanentsChoice { .. }
+        | WaitingFor::CopyRetarget { .. }
+        | WaitingFor::AssignCombatDamage { .. }
+        | WaitingFor::AssignBlockerDamage { .. }
+        | WaitingFor::DistributeAmong { .. }
+        | WaitingFor::MoveCountersDistribution { .. }
+        | WaitingFor::RemoveCountersChoice { .. }
+        | WaitingFor::PayAmountChoice { .. }
+        | WaitingFor::RetargetChoice { .. }
+        | WaitingFor::CombatTaxPayment { .. }
+        | WaitingFor::PhyrexianPayment { .. } => return None,
+    };
+    if asking == ObjectId(0) || asking != entry.source_id {
+        return None;
+    }
+    // CR 708.2 + CR 708.5: a face-down source is nameless, even to the player who may look at it.
+    if matches!(&entry.kind, StackEntryKind::ActivatedAbility { .. }) {
+        super::filter::name_value(&state.objects.get(&asking)?.name)?;
+    }
+    let source = stack_row_source(filtered, entry);
+    // CR 400.7 + CR 113.7a: a successor cannot stand in for the original source.
+    match &entry.kind {
+        StackEntryKind::TriggeredAbility {
+            source_name,
+            ability,
+            ..
+        } => {
+            // CR 708.2: a nameless attacker may since have turned face up.
+            let context = ability.trigger_source.as_ref()?;
+            if source_name.is_empty() || context.identity.reference.object_id != asking {
+                return None;
+            }
+        }
+        StackEntryKind::ActivatedAbility { ability, .. } => {
+            if source.live?.incarnation != ability.announced_source_incarnation? {
+                return None;
+            }
+        }
+        StackEntryKind::Spell { .. } => {
+            if !super::stack::resolving_spell_is_still_on_the_stack(filtered, asking) {
+                return None;
+            }
+        }
+        StackEntryKind::KeywordAction { .. } | StackEntryKind::CombatDamage { .. } => return None,
+    }
+    source.into_choice()
+}
+
+impl StackRowSource<'_> {
+    fn into_choice(self) -> Option<ChoiceSourceView> {
+        let name = self.name;
+        if name.trim().is_empty()
+            || name == super::visibility::HIDDEN_CARD_NAME
+            || self
+                .live
+                .is_some_and(|obj| obj.name == super::visibility::HIDDEN_CARD_NAME)
+        {
+            return None;
+        }
+        let object_id = self.live.filter(|obj| obj.name == name).map(|obj| obj.id);
+        Some(ChoiceSourceView { name, object_id })
+    }
+}
+
+fn stack_row_source<'a>(state: &'a GameState, entry: &StackEntry) -> StackRowSource<'a> {
+    let mut live = None;
     let live_art = |object| {
         (
             live_source_printing(object),
@@ -6622,19 +7122,22 @@ fn stack_row_source(state: &GameState, entry: &StackEntry) -> StackRowSource {
             // discloses the latched name. Never borrow from a newer incarnation.
             let (printing, printed_ref) = match ability.trigger_source.as_ref() {
                 Some(context) => match context.source_read(state) {
-                    TriggerSourceRead::ExactLive(object) if object.name == *source_name => {
-                        live_art(object)
+                    TriggerSourceRead::ExactLive(object) => {
+                        live = Some(object);
+                        if object.name == *source_name {
+                            live_art(object)
+                        } else {
+                            (DisplayOnly::default(), None)
+                        }
                     }
                     TriggerSourceRead::Latched(context) if context.lki.name == *source_name => {
                         (context.printing.clone(), context.printed_ref.as_ref())
                     }
-                    TriggerSourceRead::ExactLive(_) | TriggerSourceRead::Latched(_) => {
-                        (DisplayOnly::default(), None)
-                    }
+                    TriggerSourceRead::Latched(_) => (DisplayOnly::default(), None),
                 },
                 // Legacy/synthetic rows read the live source; a departed source without a context has no latched
                 // printing or printed identity, so the row discloses neither.
-                None => match live {
+                None => match state.objects.get(&entry.source_id) {
                     Some(object) => live_art(object),
                     None => (DisplayOnly::default(), None),
                 },
@@ -6645,8 +7148,9 @@ fn stack_row_source(state: &GameState, entry: &StackEntry) -> StackRowSource {
         | StackEntryKind::ActivatedAbility { .. }
         | StackEntryKind::Spell { .. }
         | StackEntryKind::KeywordAction { .. }
-        | StackEntryKind::CombatDamage { .. } => match live {
+        | StackEntryKind::CombatDamage { .. } => match state.objects.get(&entry.source_id) {
             Some(object) => {
+                live = Some(object);
                 let (printing, printed_ref) = live_art(object);
                 (object.name.clone(), printing, printed_ref)
             }
@@ -6656,6 +7160,7 @@ fn stack_row_source(state: &GameState, entry: &StackEntry) -> StackRowSource {
     // Retained contexts may keep identity after their printing is concealed.
     let printed_ref = printed_ref.filter(|_| printing.get().is_some()).cloned();
     StackRowSource {
+        live,
         name,
         printing,
         printed_ref,

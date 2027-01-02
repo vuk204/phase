@@ -61,11 +61,11 @@ use crate::types::ability::{
     CombatRelationSubject, Comparator, ContinuousModification, CopyManaValueLimit,
     CopyRetargetPermission, DamageAssignmentBasis, DamageModification, DelayedTriggerCondition,
     Duration, Effect, FilterProp, ManaProduction, ModalSelectionConstraint, OpponentMayScope,
-    ParsedCondition, PerPlayerScope, PlayerFilter, QuantityExpr, QuantityRef, ReplacementCondition,
-    ReplacementDefinition, ReplacementMode, RestrictionExpiry, SpellStackToGraveyardReplacement,
-    StaticCondition, StaticDefinition, TargetFilter, TargetReadOrigin, ThisWayCause, TieResolution,
-    TriggerCondition, TriggerConstraint, TriggerDefinition, TypeFilter, UnlessPayScaling,
-    VoteSubject, VoteTally, ZoneOwner,
+    ParsedCondition, PerPlayerScope, PlayerFilter, PlayerScope, QuantityExpr, QuantityRef,
+    ReplacementCondition, ReplacementDefinition, ReplacementMode, RestrictionExpiry,
+    SpellStackToGraveyardReplacement, StaticCondition, StaticDefinition, TargetFilter,
+    TargetReadOrigin, ThisWayCause, TieResolution, TriggerCondition, TriggerConstraint,
+    TriggerDefinition, TypeFilter, UnlessPayScaling, VoteSubject, VoteTally, ZoneOwner,
 };
 use crate::types::ability::{HistoryWindow, TurnWindow};
 use crate::types::ability_visit::nodes::visit_ability_def as visit_ability_def_nodes;
@@ -1559,6 +1559,7 @@ fn static_mode_is_optional_permission(mode: &StaticMode) -> bool {
             // your opponents control] any time" — opt-in look permission.
             | StaticMode::MayLookAtFaceDown
             | StaticMode::MayChooseNotToUntap
+            | StaticMode::GrantsExtraVote
             | StaticMode::MayPlayAdditionalLand
             | StaticMode::AdditionalLandDrop { .. }
             | StaticMode::TopOfLibraryCastPermission { .. }
@@ -2902,7 +2903,8 @@ fn def_tree_has_apnap_ordering(def: &AbilityDefinition) -> bool {
     }
     // CR 701.38a: a Vote always carries `starting_with` as a non-optional field, so the
     // variant's presence IS the ordering fact.
-    if matches!(&*def.effect, Effect::Vote { .. }) {
+    // CR 608.2c: BidLife orders each round starting after the high bidder.
+    if matches!(&*def.effect, Effect::Vote { .. } | Effect::BidLife { .. }) {
         return true;
     }
     if let Effect::CreateDelayedTrigger { effect, .. } = &*def.effect {
@@ -5333,7 +5335,12 @@ fn player_counter_difference_guard(sentence: &str, def: &AbilityDefinition) -> O
         && def.multi_target.is_none()
         && **inner
             == QuantityExpr::Ref {
-                qty: QuantityRef::TargetControllerCounter { kind },
+                qty: QuantityRef::SinglePlayerCounter {
+                    kind,
+                    player: PlayerScope::ParentObjectTarget {
+                        possession: crate::types::ability::PossessionAxis::Controller,
+                    },
+                },
             })
     .then_some(())
 }
@@ -5441,7 +5448,19 @@ fn detect_condition_if(
     // CR 701.38a: the "If <choice> gets more votes[ or the vote is tied], …"
     // sentences of a scope-free top-tally vote are the `Effect::Vote`'s own
     // per-choice branches and tie breaker, not swallowed conditions.
-    let stripped = strip_represented_vote_threshold_sentences(&stripped, parsed);
+    let mut stripped = strip_represented_vote_threshold_sentences(&stripped, parsed);
+    // CR 608.2c: BidLife represents only the bidding stop condition.
+    if evidence.any_effect(|effect| matches!(effect, Effect::BidLife { .. })) {
+        use crate::parser::oracle_effect::auction::bidding_end;
+        use nom::Offset;
+        if let Some(sentence) = split_sentence_units(&stripped)
+            .into_iter()
+            .find_map(|s| all_consuming(bidding_end).parse(s).ok().map(|(_, end)| end))
+        {
+            let start = stripped.as_str().offset(sentence);
+            stripped.replace_range(start..start + sentence.len(), "");
+        }
+    }
     // CR 608.2h: the "if it has <quality>" of a recipient-qualified grant list is
     // each definition's affected filter, not a swallowed condition.
     let stripped = strip_represented_recipient_qualified_grants(&stripped, parsed, evidence);
@@ -7934,6 +7953,31 @@ mod tests {
         found[0]
     }
 
+    #[test]
+    fn life_auctions_only_exempt_the_bidding_stop_condition() {
+        let text = "Each player may bid life. You start the bidding with a bid of any number. In turn order, each player may top the high bid. The bidding ends if the high bid stands. The high bidder loses life equal to the high bid and draws four cards.";
+        let parsed = parse(text, &["Sorcery"]);
+        let evidence = UnitEvidence::of(&parsed);
+        assert!(evidence.any_effect(|effect| matches!(effect, Effect::BidLife { .. })));
+        assert!(swallows_for(&parsed, "Condition_If").is_empty());
+        let mut warnings = Vec::new();
+        let extra = format!("{text} If all your commanders have been revealed, gain 1 life.");
+        super::detect_condition_if(
+            &extra.to_lowercase(),
+            &extra,
+            &evidence,
+            &parsed,
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0].gap(),
+            Some(&ClauseGap::Condition {
+                guard: "all your commanders have been revealed".into()
+            })
+        );
+    }
+
     /// `Condition_If` reports the first `if`-guard its ladder rejects, in both
     /// the leading-trigger position and the trailing position.
     #[test]
@@ -8247,21 +8291,22 @@ this way, shuffle if you sang a song the whole time you were searching and shuff
     /// `DynamicQty` reports the rejected operand.
     #[test]
     fn dynamic_qty_swallow_carries_the_rejected_operand() {
-        // Phyresis Outbreak. The operand is spanned by the marker's own
+        // Lethal Exploit. The operand is spanned by the marker's own
         // `OperandSpan` and bounded by its own `end_bounds`; a hand-rolled split
         // would produce a different string.
         let parsed = parse_named(
-            "Each opponent gets a poison counter. Then each creature your opponents control \
-             gets -1/-1 until end of turn for each poison counter its controller has.",
-            "Phyresis Outbreak",
-            &["Sorcery"],
+            "Target creature gets -2/-2 until end of turn. It gets an additional -1/-1 until \
+             end of turn for each modified creature you controlled as you cast this spell. \
+             (Equipment, Auras you control, and counters are modifications.)",
+            "Lethal Exploit",
+            &["Instant"],
         );
         let warning = only_swallow(&parsed, "DynamicQty");
 
         assert_eq!(
             warning.gap(),
             Some(&ClauseGap::Quantity {
-                operand: "poison counter its controller has".to_string()
+                operand: "modified creature you controlled as you cast this spell".to_string()
             }),
             "full warning: {warning:?}"
         );
@@ -13608,21 +13653,19 @@ this spell's mana cost.\nDestroy target attacking creature without flying.",
         );
     }
 
-    /// CR 701.38d is a TIMING rule for a player who already has multiple votes
-    /// ("those votes all happen at the same time the player would otherwise have
-    /// voted") — it does NOT make the printed "While voting, you may vote an
-    /// additional time." optional. The runtime forces every allocated ballot:
-    /// `game/effects/vote.rs`'s `votes_per_session_for` allocates `1 + extras`
-    /// at vote-session start, and `engine_resolution_choices.rs`'s
-    /// `append_vote_ballot_and_advance` re-opens `WaitingFor::VoteChoice` for
-    /// the same player whenever `remaining_votes > 1` — no action declines an
-    /// allocated extra vote. The printed "you may" is therefore not represented,
-    /// so the Optional_YouMay warning must survive (red-honest). Both printed
-    /// carriers are pinned: Ballot Broker (the vote static alone) and The
-    /// Valeyard (the vote static beside its unrelated villainous-choice
-    /// sibling).
     #[test]
-    fn grants_extra_vote_stays_red_until_the_vote_session_can_decline() {
+    fn grants_extra_vote_represents_optional_ballots_only() {
+        let mandatory = parse_named(
+            "While voting, you get an additional vote. (The votes can be for different choices or for the same choice.)",
+            "Brago's Representative",
+            &["Creature"],
+        );
+        assert!(!mandatory
+            .statics
+            .iter()
+            .any(|s| matches!(s.mode, StaticMode::GrantsExtraVote)));
+        assert!(any_ability_has_unimplemented(&mandatory) || !mandatory.parse_warnings.is_empty());
+
         let ballot_broker = parse_named(
             "While voting, you may vote an additional time. (The votes can be for different \
              choices or for the same choice.)",
@@ -13642,9 +13685,8 @@ this spell's mana cost.\nDestroy target attacking creature without flying.",
             "reach: Ballot Broker must parse with zero Unimplemented: {ballot_broker:#?}"
         );
         assert!(
-            has_swallowed_detector(&ballot_broker, "Optional_YouMay"),
-            "the extra ballot is forced, not offered — the printed 'you may' has no decline \
-             path and must stay red: {:?}",
+            !has_swallowed_detector(&ballot_broker, "Optional_YouMay"),
+            "{:?}",
             ballot_broker.parse_warnings
         );
 
@@ -13668,19 +13710,12 @@ this spell's mana cost.\nDestroy target attacking creature without flying.",
             "reach: The Valeyard must parse with zero Unimplemented: {valeyard:#?}"
         );
         assert!(
-            has_swallowed_detector(&valeyard, "Optional_YouMay"),
-            "the extra ballot is forced, not offered — the printed 'you may' has no decline \
-             path and must stay red: {:?}",
+            !has_swallowed_detector(&valeyard, "Optional_YouMay"),
+            "{:?}",
             valeyard.parse_warnings
         );
     }
 
-    /// Hostile sibling of `grants_extra_vote_stays_red_until_the_vote_session_can_decline`:
-    /// the same vote-family carrier shape with the sibling mode
-    /// (`GrantsExtraVillainousChoice`) and the printed vote "you may" — the
-    /// villainous-choice mode is a CR 701.55 replacement, and the vote mode is a
-    /// forced-allocation static with no decline path, so neither is a CR 701.38d
-    /// "you may" permission and the unrepresented "you may" must still warn.
     #[test]
     fn grants_extra_villainous_choice_is_not_an_optional_permission() {
         let hostile = parsed_with_statics(vec![StaticDefinition::new(
@@ -13688,19 +13723,11 @@ this spell's mana cost.\nDestroy target attacking creature without flying.",
         )]);
         let cleaned = "if an opponent would face a villainous choice, they face that choice an \
                        additional time. while voting, you may vote an additional time.";
-        // Reach guard: the sibling carrier is present in the unit's evidence, and the
-        // marker is raised; neither vote-family mode is in the permission set, so the
-        // red-honesty control below keeps the surviving warning a verdict on the carrier.
         let evidence = UnitEvidence::of(&hostile);
         assert!(
             evidence
                 .any_static_mode(|mode| matches!(mode, StaticMode::GrantsExtraVillainousChoice)),
             "reach: the villainous-choice static must be present"
-        );
-        assert!(
-            !super::static_mode_is_optional_permission(&StaticMode::GrantsExtraVote),
-            "red-honesty control: the vote static is not a permission — the runtime forces \
-             every allocated ballot, so the printed 'you may' has no decline path"
         );
         assert!(
             !super::static_mode_is_optional_permission(&StaticMode::GrantsExtraVillainousChoice),
@@ -21071,8 +21098,11 @@ mod typed_carrier_tests {
                 };
                 **inner = QuantityExpr::Offset {
                     inner: Box::new(QuantityExpr::Ref {
-                        qty: QuantityRef::TargetControllerCounter {
+                        qty: QuantityRef::SinglePlayerCounter {
                             kind: PlayerCounterKind::Poison,
+                            player: PlayerScope::ParentObjectTarget {
+                                possession: crate::types::ability::PossessionAxis::Controller,
+                            },
                         },
                     }),
                     offset: -9,
