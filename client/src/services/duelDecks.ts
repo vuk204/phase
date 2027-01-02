@@ -1,10 +1,10 @@
-import type { DeckEntry, DeckMap } from "../hooks/useDecks";
+import type { DeckEntry, DeckMap, PublishedDeckMap } from "../hooks/useDecks";
 import type { SetList } from "../hooks/useSetList";
 
 /** MTGJSON product types sold as two decks meant to be played against each other. */
 const DUEL_DECK_TYPES: ReadonlySet<string> = new Set(["Duel Deck", "MTGO Duel Deck"]);
 
-export function isDuelDeck(deck: DeckEntry): boolean {
+export function isDuelDeck(deck: Pick<DeckEntry, "type">): boolean {
   return DUEL_DECK_TYPES.has(deck.type);
 }
 
@@ -69,13 +69,13 @@ const PRODUCT_LINE = /^Duel Decks(?: Anthology)?: /;
  *
  * The title is part of the name a saved copy is found by, so it stays the same in every UI
  * language, and a Duel Deck without one is left out: a copy saved under its plain name would
- * be lost as soon as the title was known. A title `decks` already carries is kept.
+ * be lost as soon as the title was known.
  */
-export function withDuelDeckProducts(decks: DeckMap, sets: SetList | null): DeckMap {
+export function withDuelDeckProducts(decks: PublishedDeckMap, sets: SetList | null): DeckMap {
   return Object.fromEntries(
     Object.entries(decks).flatMap(([deckId, deck]) => {
       if (!isDuelDeck(deck)) return [[deckId, deck]];
-      const product = deck.product ?? sets?.[deck.code]?.name.replace(PRODUCT_LINE, "");
+      const product = sets?.[deck.code]?.name.replace(PRODUCT_LINE, "");
       return product ? [[deckId, { ...deck, product }]] : [];
     }),
   );

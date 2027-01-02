@@ -12,6 +12,8 @@ const deck = (name: string, code: string, card: string) => ({
   type: "Duel Deck",
   coveragePct: 100,
   mainBoard: [{ name: card, count: 60 }],
+  // Not a published field: a title from the file must not stand in for the set list's.
+  product: "From the file",
 });
 
 afterEach(() => {

@@ -71,18 +71,23 @@ describe("loadPreconDeckMap", () => {
     }), { status: 200 }));
     await expect(loadPreconDeckMap()).resolves.toBeNull();
 
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      starter: { ...validDeckMap().starter, unsupported: 1 },
+    }), { status: 200 }));
+    await expect(loadPreconDeckMap()).resolves.toBeNull();
+
     let resolveFetch!: (response: Response) => void;
     fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveFetch = resolve; }));
     const first = loadPreconDeckMap();
     const second = loadPreconDeckMap();
     expect(second).toBe(first);
-    expect(fetchMock).toHaveBeenCalledTimes(10);
+    expect(fetchMock).toHaveBeenCalledTimes(11);
 
     resolveFetch(new Response(JSON.stringify(validDeckMap()), { status: 200 }));
     await expect(first).resolves.toEqual(validDeckMap());
     await expect(second).resolves.toEqual(validDeckMap());
     await expect(loadPreconDeckMap()).resolves.toEqual(validDeckMap());
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/decks.json")).toHaveLength(10);
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/decks.json")).toHaveLength(11);
   });
 
   it("names the product of a loaded Duel Deck", async () => {
@@ -239,6 +244,25 @@ describe("loadPreconDeckMap", () => {
     expect(Object.keys((await loadPreconDeckMap("complete")) ?? {})).toHaveLength(2);
     expect(changed).toHaveBeenCalledTimes(1);
     window.removeEventListener(DECKS_CHANGED_EVENT, changed);
+  });
+
+  it("takes titles from the set list only, whatever the deck file carries", async () => {
+    let setListAnswer = () => new Response("", { status: 503 });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url === "/set-list.json"
+      ? setListAnswer()
+      : new Response(JSON.stringify({
+        starter: { ...validDeckMap().starter, product: "From the file" },
+        Elves_DD1: { ...validDeckMap().starter, code: "DD1", name: "Elves", type: "Duel Deck", product: "From the file" },
+      })))));
+    const { loadPreconDeckMap } = await loadDecksModule();
+
+    await expect(loadPreconDeckMap()).resolves.toEqual(validDeckMap());
+    await expect(loadPreconDeckMap("complete")).resolves.toBeNull();
+
+    setListAnswer = setList;
+    const decks = await loadPreconDeckMap("complete");
+    expect(decks?.starter).toEqual(validDeckMap().starter);
+    expect(decks?.Elves_DD1.product).toBe("Elves vs. Goblins");
   });
 });
 

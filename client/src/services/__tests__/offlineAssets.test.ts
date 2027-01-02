@@ -398,6 +398,8 @@ describe("prepareOfflineAssets", () => {
         type: "Duel Deck",
         coveragePct: 100,
         mainBoard: [{ name: "Lightning Bolt", count: 60 }],
+        // Not a published field: a title from the file must not stand in for the set list's.
+        product: "From the file",
       },
       WoodlandWarriors_DDU: {
         code: "DDU",
@@ -405,6 +407,8 @@ describe("prepareOfflineAssets", () => {
         type: "Duel Deck",
         coveragePct: 100,
         mainBoard: [{ name: "Lightning Bolt", count: 60 }],
+        // Not a published field: a title from the file must not stand in for the set list's.
+        product: "From the file",
       },
     };
     const titles = {

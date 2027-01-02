@@ -14,7 +14,7 @@ export interface DeckEntry {
   code: string;
   name: string;
   type: string;
-  /** "Elves vs. Goblins", for a half of a two-deck product. Derived on load, not in the file. */
+  /** "Elves vs. Goblins", for a half of a two-deck product. From the set list, never from the file. */
   product?: string;
   releaseDate?: string;
   /** Share of mainboard+commander copies (counting duplicates) the engine
@@ -30,6 +30,9 @@ export interface DeckEntry {
 
 export type DeckMap = Record<string, DeckEntry>;
 
+/** The decks as the file lists them, before the set list gives Duel Decks their titles. */
+export type PublishedDeckMap = Record<string, Omit<DeckEntry, "product">>;
+
 /**
  * The format a precon's product line is offered under, or `undefined` for a line
  * the client does not offer. Duel Decks were never built for a sanctioned format:
@@ -43,7 +46,7 @@ export function preconFormat(deck: DeckEntry): GameFormat | undefined {
 }
 
 /** The published decks as downloaded, kept so that only the set list is requested again. */
-let published: DeckMap | null = null;
+let published: PublishedDeckMap | null = null;
 /**
  * The decks on offer: the published ones, less the Duel Decks still waiting for their titles.
  * Replaced only by a map with more decks, for the page's lifetime: a deck offered once may have
@@ -59,9 +62,9 @@ let fetchPromise: Promise<DeckMap | null> | null = null;
 /** Whether any load has settled. */
 let settled = false;
 
-const deckCount = (decks: DeckMap | null) => Object.keys(decks ?? {}).length;
+const deckCount = (decks: PublishedDeckMap | null) => Object.keys(decks ?? {}).length;
 
-function isDeckMap(value: unknown): value is DeckMap {
+function isDeckMap(value: unknown): value is PublishedDeckMap {
   if (!value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length) {
     return false;
   }
@@ -80,12 +83,21 @@ function isDeckMap(value: unknown): value is DeckMap {
       && typeof deck.type === "string"
       && typeof deck.coveragePct === "number"
       && (deck.releaseDate === undefined || typeof deck.releaseDate === "string")
+      && (deck.unsupported === undefined
+        || (Array.isArray(deck.unsupported) && deck.unsupported.every((name) => typeof name === "string")))
       && isCardList(deck.mainBoard)
       && (deck.sideBoard === undefined
         || isCardList(deck.sideBoard))
       && (deck.commander === undefined
         || isCardList(deck.commander));
   });
+}
+
+/** `decks` without any `product` the file carries: saved copies are found by the set list's title. */
+function withoutFileProducts(decks: DeckMap): PublishedDeckMap {
+  return Object.fromEntries(
+    Object.entries(decks).map(([deckId, { product: _product, ...deck }]) => [deckId, deck]),
+  );
 }
 
 /**
@@ -105,12 +117,18 @@ export function loadPreconDeckMap(need: PreconCatalogNeed = "available"): Promis
         if (!response.ok) return null;
         const data: unknown = await response.json();
         if (!isDeckMap(data)) return null;
-        published = data;
+        published = withoutFileProducts(data);
       }
       const sets = await loadSetList(settled ? "refresh" : "cached");
-      complete = deckCount(withDuelDeckProducts(published, sets)) === deckCount(published);
-      const titled = withDuelDeckProducts({ ...published, ...available }, sets);
-      if (!available || deckCount(titled) > deckCount(available)) available = titled;
+      const titled = withDuelDeckProducts(published, sets);
+      complete = deckCount(titled) === deckCount(published);
+      // In the file's order, each deck under the title it was first offered with.
+      const offered: DeckMap = {};
+      for (const deckId of Object.keys(published)) {
+        const deck = available?.[deckId] ?? titled[deckId];
+        if (deck) offered[deckId] = deck;
+      }
+      if (!available || deckCount(offered) > deckCount(available)) available = offered;
       return available;
     })()
       .catch(() => null);
