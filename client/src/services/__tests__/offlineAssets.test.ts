@@ -56,8 +56,8 @@ vi.mock("../../hooks/useDecks.ts", async (importOriginal) => {
   dependencies.actual.decks = actual;
   return {
     ...actual,
-    loadPreconDeckMap: () => dependencies.useRealLoaders
-      ? actual.loadPreconDeckMap()
+    loadPreconDeckMap: (...args: Parameters<typeof actual.loadPreconDeckMap>) => dependencies.useRealLoaders
+      ? actual.loadPreconDeckMap(...args)
       : dependencies.loadPreconDeckMap(),
   };
 });
@@ -392,12 +392,38 @@ describe("prepareOfflineAssets", () => {
         coveragePct: 100,
         mainBoard: [{ name: "Lightning Bolt", count: 1 }],
       },
+      Goblins_DD1: {
+        code: "DD1",
+        name: "Goblins",
+        type: "Duel Deck",
+        coveragePct: 100,
+        mainBoard: [{ name: "Lightning Bolt", count: 60 }],
+        // Not a published field: a title from the file must not stand in for the set list's.
+        product: "From the file",
+      },
+      WoodlandWarriors_DDU: {
+        code: "DDU",
+        name: "Woodland Warriors",
+        type: "Duel Deck",
+        coveragePct: 100,
+        mainBoard: [{ name: "Lightning Bolt", count: 60 }],
+        // Not a published field: a title from the file must not stand in for the set list's.
+        product: "From the file",
+      },
     };
+    const titles = {
+      DD1: { code: "DD1", name: "Duel Decks: Elves vs. Goblins", isOnlineOnly: false },
+      DDU: { code: "DDU", name: "Duel Decks: Elves vs. Inventors", isOnlineOnly: false },
+    };
+    let sets: Record<string, unknown> = { TST: { code: "TST", name: "Test Set", isOnlineOnly: false } };
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/card-data.json") return Promise.resolve(new Response(minimalCardDataExport, { status: 200 }));
       if (url === "/scryfall-data.json") return Promise.resolve(new Response(JSON.stringify(scryfallData), { status: 200 }));
       if (url === "/decks.json") return Promise.resolve(new Response(JSON.stringify(precons), { status: 200 }));
+      if (url === "/set-list.json") {
+        return Promise.resolve(new Response(JSON.stringify(sets), { status: 200 }));
+      }
       return Promise.reject(new Error(`Unexpected fetch: ${url}`));
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -432,6 +458,17 @@ describe("prepareOfflineAssets", () => {
     dependencies.prepareDeckLibraryForOffline.mockResolvedValue("not-installed");
     const { prepareOfflineAssets } = await loadOfflineAssets();
 
+    // The Commander deck loads each time, but no list names every Duel Deck's set. The last two
+    // name them all between them, which a cold launch with only the last one cannot use.
+    for (const partial of [sets, { DD1: titles.DD1 }, { DDU: titles.DDU }]) {
+      sets = partial;
+      await expect(prepareOfflineAssets()).resolves.toMatchObject({
+        status: "not-ready",
+        capabilities: { preconCatalog: { status: "not-ready" }, bundledAiCatalog: { status: "ready" } },
+      });
+    }
+    sets = titles;
+
     await expect(prepareOfflineAssets()).resolves.toEqual({
       status: "ready",
       capabilities: {
@@ -456,7 +493,11 @@ describe("prepareOfflineAssets", () => {
       cards: [{ name: "Lightning Bolt" }],
       total: 1,
     });
-    await expect(decks.loadPreconDeckMap()).resolves.toEqual(precons);
+    await expect(decks.loadPreconDeckMap()).resolves.toEqual({
+      ...precons,
+      Goblins_DD1: { ...precons.Goblins_DD1, product: "Elves vs. Goblins" },
+      WoodlandWarriors_DDU: { ...precons.WoodlandWarriors_DDU, product: "Elves vs. Inventors" },
+    });
     const catalog = await catalogService.buildDeckCatalog();
 
     expect(catalog.some((candidate) => candidate.source.type === "precon"
