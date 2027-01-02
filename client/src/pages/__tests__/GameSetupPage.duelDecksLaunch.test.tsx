@@ -15,15 +15,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineAdapter, MatchType } from "../../adapter/types";
 import { ACTIVE_DECK_KEY, STORAGE_KEY_PREFIX } from "../../constants/storage";
 import type { ParsedDeck } from "../../services/deckParser";
-import { useGameStore } from "../../stores/gameStore";
-import { AI_DECK_RANDOM, usePreferencesStore } from "../../stores/preferencesStore";
 import {
   installFifoWebLocks,
   resetSavedDeckLibraryForTests,
   uninstallWebLocks,
 } from "../../test/helpers/webLocks";
-import { GamePage } from "../GamePage";
-import { GameSetupPage } from "../GameSetupPage";
 
 const adapter = vi.hoisted(() => ({
   initialize: vi.fn(async () => undefined),
@@ -60,8 +56,8 @@ vi.mock("../../components/menu/MyDecks", async (importOriginal) => ({
   MyDecks: () => null,
 }));
 
-const half = (name: string, card: string) => ({
-  code: "DD1",
+const half = (name: string, card: string, code = "DD1") => ({
+  code,
   name,
   type: "Duel Deck",
   // Below the coverage floor set here: a Random opponent is never the published list,
@@ -80,9 +76,35 @@ function saveFreeformDeck(name: string, card: string) {
 
 const sixty = (card: string) => Array.from({ length: 60 }, () => card);
 
+const title = (code: string, name: string) => ({ [code]: { code, name: `Duel Decks: ${name}`, isOnlineOnly: false } });
+
+/** What the server publishes. */
+let deckFeed: Record<string, unknown>;
+let setList: Record<string, unknown>;
+
 /** Picks Elves in the setup page, starts the match, and returns what the engine was given. */
-async function launchElves() {
+async function launchElves({ lastMatchType = "Bo1", afterPick }: {
+  lastMatchType?: MatchType;
+  afterPick?: () => void;
+} = {}) {
   const user = userEvent.setup();
+  // The loaders keep what they loaded for the page's lifetime; each test starts without it.
+  vi.resetModules();
+  const { AI_DECK_RANDOM, usePreferencesStore } = await import("../../stores/preferencesStore");
+  const { GameSetupPage } = await import("../GameSetupPage");
+  const { GamePage } = await import("../GamePage");
+  usePreferencesStore.setState({
+    aiSeats: [{ difficulty: "Medium", deckId: AI_DECK_RANDOM }],
+    aiArchetypeFilter: "Any",
+    aiCoverageFloor: 90,
+    cedhMode: false,
+    nativeEngineEnabled: false,
+    artChain: [],
+    artOverrides: {},
+    lastFormat: "Freeform",
+    lastPlayerCount: 2,
+    lastMatchType,
+  });
   render(
     <MemoryRouter initialEntries={["/setup"]}>
       <Routes>
@@ -95,6 +117,7 @@ async function launchElves() {
   await user.click(await screen.findByRole("button", { name: /^Duel Decks/ }));
   await user.click(await screen.findByRole("button", { name: /^Play Elves/ }));
   await waitFor(() => expect(localStorage.getItem(ACTIVE_DECK_KEY)).not.toBeNull());
+  afterPick?.();
   const start = await screen.findByRole("button", { name: /^Start Match/ });
   await waitFor(() => expect(start).toBeEnabled());
   await user.click(start);
@@ -111,26 +134,12 @@ beforeEach(async () => {
   localStorage.clear();
   installFifoWebLocks();
   await resetSavedDeckLibraryForTests();
+  deckFeed = { Elves_DD1: half("Elves", "Forest"), Goblins_DD1: half("Goblins", "Mountain") };
+  setList = title("DD1", "Elves vs. Goblins");
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url === "/set-list.json") {
-      return new Response(JSON.stringify({ DD1: { code: "DD1", name: "Duel Decks: Elves vs. Goblins", isOnlineOnly: false } }));
-    }
-    return url === "/decks.json"
-      ? new Response(JSON.stringify({ Elves_DD1: half("Elves", "Forest"), Goblins_DD1: half("Goblins", "Mountain") }))
-      : new Response("", { status: 404 });
+    if (url === "/set-list.json") return new Response(JSON.stringify(setList));
+    return url === "/decks.json" ? new Response(JSON.stringify(deckFeed)) : new Response("", { status: 404 });
   }));
-  usePreferencesStore.setState({
-    aiSeats: [{ difficulty: "Medium", deckId: AI_DECK_RANDOM }],
-    aiArchetypeFilter: "Any",
-    aiCoverageFloor: 90,
-    cedhMode: false,
-    nativeEngineEnabled: false,
-    artChain: [],
-    artOverrides: {},
-    lastFormat: "Freeform",
-    lastPlayerCount: 2,
-    lastMatchType: "Bo1",
-  });
 });
 
 afterEach(() => {
@@ -138,16 +147,14 @@ afterEach(() => {
   uninstallWebLocks();
   vi.unstubAllGlobals();
   adapter.initializeGame.mockClear();
-  useGameStore.setState({ adapter: null, gameId: null });
 });
 
 describe("a Duel Decks matchup at game start", () => {
   it("is best of one with both published lists after a remembered best of three", async () => {
-    usePreferencesStore.setState({ lastMatchType: "Bo3" });
     // The only deck here that is legal in best of three.
     saveFreeformDeck("Rival", "Swamp");
 
-    const { decks, format, match } = await launchElves();
+    const { decks, format, match } = await launchElves({ lastMatchType: "Bo3" });
 
     expect(match).toMatchObject({ match_type: "Bo1" });
     expect(format).toMatchObject({ format: "Freeform" });
@@ -162,6 +169,30 @@ describe("a Duel Decks matchup at game start", () => {
 
     const { decks } = await launchElves();
 
+    expect(decks.opponent.main_deck).toEqual(sixty("Mountain"));
+    expect(decks.player.main_deck).toEqual(sixty("Forest"));
+  });
+
+  it("keeps the picked rival when a later set list names only other sets", async () => {
+    deckFeed = {
+      ...deckFeed,
+      IngeniousMachinists_DDU: half("Ingenious Machinists", "Plains", "DDU"),
+      WoodlandWarriors_DDU: half("Woodland Warriors", "Island", "DDU"),
+    };
+    saveFreeformDeck("Rival", "Swamp");
+    let requestsAtPick = 0;
+    const setListRequests = () =>
+      vi.mocked(fetch).mock.calls.filter(([url]) => url === "/set-list.json").length;
+
+    const { decks } = await launchElves({
+      afterPick: () => {
+        setList = title("DDU", "Elves vs. Inventors");
+        requestsAtPick = setListRequests();
+      },
+    });
+
+    // The catalog was read again with the list that no longer names the rival's set.
+    expect(setListRequests()).toBeGreaterThan(requestsAtPick);
     expect(decks.opponent.main_deck).toEqual(sixty("Mountain"));
     expect(decks.player.main_deck).toEqual(sixty("Forest"));
   });

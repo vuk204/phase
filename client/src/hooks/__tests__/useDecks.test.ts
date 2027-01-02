@@ -1,3 +1,4 @@
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DECKS_CHANGED_EVENT } from "../../constants/storage";
@@ -27,6 +28,7 @@ const setList = () => new Response(JSON.stringify({
 const answerSetList = async (_url: string) => setList();
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
 });
 
@@ -205,5 +207,59 @@ describe("loadPreconDeckMap", () => {
     expect(Object.keys((await loadPreconDeckMap("complete")) ?? {})).toEqual(["Elves_DD1", "Jace_DD2"]);
     await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
     window.removeEventListener(DECKS_CHANGED_EVENT, changed);
+  });
+
+  it("keeps the decks an earlier set list titled when a later one names other sets", async () => {
+    const changed = vi.fn();
+    window.addEventListener(DECKS_CHANGED_EVENT, changed);
+    const duelDeck = (code: string, name: string) => ({ ...validDeckMap().starter, code, name, type: "Duel Deck" });
+    let setListAnswer: () => Response = setList;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url === "/set-list.json"
+      ? setListAnswer()
+      : new Response(JSON.stringify({
+        Elves_DD1: duelDeck("DD1", "Elves"),
+        WoodlandWarriors_DDU: duelDeck("DDU", "Woodland Warriors"),
+      })))));
+    const { loadPreconDeckMap } = await loadDecksModule();
+    const products = async () => Object.values((await loadPreconDeckMap()) ?? {}).map(({ product }) => product);
+
+    expect(await products()).toEqual(["Elves vs. Goblins"]);
+    setListAnswer = () => new Response(JSON.stringify({
+      DDU: { code: "DDU", name: "Duel Decks: Elves vs. Inventors", isOnlineOnly: false },
+    }));
+    expect(await products()).toEqual(["Elves vs. Goblins", "Elves vs. Inventors"]);
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
+
+    // A later visit has only the last list, so the two together do not make a complete catalog.
+    await expect(loadPreconDeckMap("complete")).resolves.toBeNull();
+    setListAnswer = () => new Response(JSON.stringify({
+      DD1: { code: "DD1", name: "Duel Decks: Elves vs. Goblins", isOnlineOnly: false },
+      DDU: { code: "DDU", name: "Duel Decks: Elves vs. Inventors", isOnlineOnly: false },
+    }));
+    expect(Object.keys((await loadPreconDeckMap("complete")) ?? {})).toHaveLength(2);
+    expect(changed).toHaveBeenCalledTimes(1);
+    window.removeEventListener(DECKS_CHANGED_EVENT, changed);
+  });
+});
+
+describe("useDecks", () => {
+  it("shows the decks another caller's load adds while it is open", async () => {
+    let setListAnswer = () => new Response("", { status: 503 });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url === "/set-list.json"
+      ? setListAnswer()
+      : new Response(JSON.stringify({
+        ...validDeckMap(),
+        Elves_DD1: { ...validDeckMap().starter, code: "DD1", name: "Elves", type: "Duel Deck" },
+      })))));
+    const { loadPreconDeckMap, useDecks } = await loadDecksModule();
+    const { result } = renderHook(() => useDecks(true));
+
+    await waitFor(() => expect(result.current.missing).toBe("error"));
+    expect(Object.keys(result.current.decks ?? {})).toEqual(["starter"]);
+
+    setListAnswer = setList;
+    await act(async () => { await loadPreconDeckMap(); });
+    expect(Object.keys(result.current.decks ?? {})).toEqual(["starter", "Elves_DD1"]);
+    expect(result.current.missing).toBeNull();
   });
 });

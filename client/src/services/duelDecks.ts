@@ -69,13 +69,13 @@ const PRODUCT_LINE = /^Duel Decks(?: Anthology)?: /;
  *
  * The title is part of the name a saved copy is found by, so it stays the same in every UI
  * language, and a Duel Deck without one is left out: a copy saved under its plain name would
- * be lost as soon as the title was known.
+ * be lost as soon as the title was known. A title `decks` already carries is kept.
  */
 export function withDuelDeckProducts(decks: DeckMap, sets: SetList | null): DeckMap {
   return Object.fromEntries(
     Object.entries(decks).flatMap(([deckId, deck]) => {
       if (!isDuelDeck(deck)) return [[deckId, deck]];
-      const product = sets?.[deck.code]?.name.replace(PRODUCT_LINE, "");
+      const product = deck.product ?? sets?.[deck.code]?.name.replace(PRODUCT_LINE, "");
       return product ? [[deckId, { ...deck, product }]] : [];
     }),
   );

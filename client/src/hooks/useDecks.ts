@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import type { GameFormat } from "../adapter/types";
 import { DECKS_CHANGED_EVENT } from "../constants/storage";
@@ -44,11 +44,22 @@ export function preconFormat(deck: DeckEntry): GameFormat | undefined {
 
 /** The published decks as downloaded, kept so that only the set list is requested again. */
 let published: DeckMap | null = null;
-/** The complete catalog. Stays `null` while any published Duel Deck is waiting for its title. */
-let cached: DeckMap | null = null;
+/**
+ * The decks on offer: the published ones, less the Duel Decks still waiting for their titles.
+ * Replaced only by a map with more decks, for the page's lifetime: a deck offered once may have
+ * been chosen, so a later set list that no longer names its set does not take it away.
+ */
+let available: DeckMap | null = null;
+/**
+ * Whether the last set list received names the set of every published Duel Deck by itself. Titles
+ * collected from several lists do not count: only the last list is kept for a later visit.
+ */
+let complete = false;
 let fetchPromise: Promise<DeckMap | null> | null = null;
-/** The most decks any load so far had to offer; `null` before the first one settles. */
-let mostOffered: number | null = null;
+/** Whether any load has settled. */
+let settled = false;
+
+const deckCount = (decks: DeckMap | null) => Object.keys(decks ?? {}).length;
 
 function isDeckMap(value: unknown): value is DeckMap {
   if (!value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length) {
@@ -79,14 +90,15 @@ function isDeckMap(value: unknown): value is DeckMap {
 
 /**
  * What a caller can use while Duel Decks wait for their titles, because the set list could not
- * be loaded or does not name their set yet: `"available"` takes the other decks, `"complete"`
- * takes only the whole catalog.
+ * be loaded or does not name their set yet: `"available"` takes the decks on offer, `"complete"`
+ * takes them only once one set list covers them all, as a later visit needs.
  */
 export type PreconCatalogNeed = "available" | "complete";
 
 /** The published decks, or `null` if what `need` asks for could not be loaded; the next call tries again. */
 export function loadPreconDeckMap(need: PreconCatalogNeed = "available"): Promise<DeckMap | null> {
   if (!fetchPromise) {
+    const before = available;
     const pending = (async () => {
       if (!published) {
         const response = await fetch(__DECKS_URL__);
@@ -95,24 +107,24 @@ export function loadPreconDeckMap(need: PreconCatalogNeed = "available"): Promis
         if (!isDeckMap(data)) return null;
         published = data;
       }
-      const sets = await loadSetList(mostOffered === null ? "cached" : "refresh");
-      const decks = withDuelDeckProducts(published, sets);
-      if (Object.keys(decks).length === Object.keys(published).length) cached = decks;
-      return decks;
+      const sets = await loadSetList(settled ? "refresh" : "cached");
+      complete = deckCount(withDuelDeckProducts(published, sets)) === deckCount(published);
+      const titled = withDuelDeckProducts({ ...published, ...available }, sets);
+      if (!available || deckCount(titled) > deckCount(available)) available = titled;
+      return available;
     })()
       .catch(() => null);
     fetchPromise = pending;
-    void pending.then((decks) => {
-      if (!cached && fetchPromise === pending) fetchPromise = null;
-      const offered = Object.keys(decks ?? {}).length;
-      const grew = mostOffered !== null && offered > mostOffered;
-      mostOffered = Math.max(mostOffered ?? 0, offered);
-      // The deck grid and the AI deck catalog were built without the decks this load
-      // added; have both read them again.
-      if (grew) window.dispatchEvent(new Event(DECKS_CHANGED_EVENT));
+    void pending.then(() => {
+      if (!complete && fetchPromise === pending) fetchPromise = null;
+      const added = settled && available !== before;
+      settled = true;
+      // The deck grid, the AI deck catalog and an open picker were built without the decks
+      // this load added; have them read again.
+      if (added) window.dispatchEvent(new Event(DECKS_CHANGED_EVENT));
     });
   }
-  return need === "complete" ? fetchPromise.then(() => cached) : fetchPromise;
+  return need === "complete" ? fetchPromise.then(() => (complete ? available : null)) : fetchPromise;
 }
 
 export type UseDecksStatus = "loading" | "success" | "error";
@@ -122,8 +134,8 @@ export interface UseDecksResult {
   decks: DeckMap | null;
   status: UseDecksStatus;
   /**
-   * How loading the Duel Decks still waiting for their titles stands; `null` once `decks` is
-   * the whole catalog.
+   * How loading the Duel Decks still waiting for their titles stands; `null` once `decks` has
+   * every published deck.
    */
   missing: "loading" | "error" | null;
 }
@@ -138,31 +150,33 @@ export interface UseDecksResult {
  *
  * Loads when `active` turns true, so a picker that stays mounted while closed
  * tries again after an incomplete load each time it is opened. Decks already
- * loaded stay listed meanwhile.
+ * loaded stay listed meanwhile, and decks another caller's load adds appear.
  */
 export function useDecks(active: boolean): UseDecksResult {
-  const [loaded, setLoaded] = useState<DeckMap | null>(null);
+  const decks = useSyncExternalStore(subscribeToDecks, () => available);
   const [status, setStatus] = useState<UseDecksStatus>("loading");
-  const complete = cached !== null;
-  const decks = cached ?? loaded;
 
   useEffect(() => {
     if (!active || complete) return;
     let current = true;
     setStatus("loading");
     void loadPreconDeckMap().then((d) => {
-      if (!current) return;
-      if (d) setLoaded(d);
-      setStatus(d ? "success" : "error");
+      if (current) setStatus(d ? "success" : "error");
     });
     return () => {
       current = false;
     };
-  }, [active, complete]);
+  }, [active]);
 
+  const everyDeckListed = decks !== null && deckCount(decks) === deckCount(published);
   return {
     decks,
     status: decks ? "success" : status,
-    missing: complete ? null : status === "loading" ? "loading" : "error",
+    missing: everyDeckListed ? null : status === "loading" ? "loading" : "error",
   };
+}
+
+function subscribeToDecks(onChange: () => void): () => void {
+  window.addEventListener(DECKS_CHANGED_EVENT, onChange);
+  return () => window.removeEventListener(DECKS_CHANGED_EVENT, onChange);
 }

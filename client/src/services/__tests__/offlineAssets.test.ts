@@ -399,8 +399,19 @@ describe("prepareOfflineAssets", () => {
         coveragePct: 100,
         mainBoard: [{ name: "Lightning Bolt", count: 60 }],
       },
+      WoodlandWarriors_DDU: {
+        code: "DDU",
+        name: "Woodland Warriors",
+        type: "Duel Deck",
+        coveragePct: 100,
+        mainBoard: [{ name: "Lightning Bolt", count: 60 }],
+      },
     };
-    const sets: Record<string, unknown> = { TST: { code: "TST", name: "Test Set", isOnlineOnly: false } };
+    const titles = {
+      DD1: { code: "DD1", name: "Duel Decks: Elves vs. Goblins", isOnlineOnly: false },
+      DDU: { code: "DDU", name: "Duel Decks: Elves vs. Inventors", isOnlineOnly: false },
+    };
+    let sets: Record<string, unknown> = { TST: { code: "TST", name: "Test Set", isOnlineOnly: false } };
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/card-data.json") return Promise.resolve(new Response(minimalCardDataExport, { status: 200 }));
@@ -443,12 +454,16 @@ describe("prepareOfflineAssets", () => {
     dependencies.prepareDeckLibraryForOffline.mockResolvedValue("not-installed");
     const { prepareOfflineAssets } = await loadOfflineAssets();
 
-    // The Commander deck loaded, but the set list does not name the Duel Deck's set yet.
-    await expect(prepareOfflineAssets()).resolves.toMatchObject({
-      status: "not-ready",
-      capabilities: { preconCatalog: { status: "not-ready" }, bundledAiCatalog: { status: "ready" } },
-    });
-    sets.DD1 = { code: "DD1", name: "Duel Decks: Elves vs. Goblins", isOnlineOnly: false };
+    // The Commander deck loads each time, but no list names every Duel Deck's set. The last two
+    // name them all between them, which a cold launch with only the last one cannot use.
+    for (const partial of [sets, { DD1: titles.DD1 }, { DDU: titles.DDU }]) {
+      sets = partial;
+      await expect(prepareOfflineAssets()).resolves.toMatchObject({
+        status: "not-ready",
+        capabilities: { preconCatalog: { status: "not-ready" }, bundledAiCatalog: { status: "ready" } },
+      });
+    }
+    sets = titles;
 
     await expect(prepareOfflineAssets()).resolves.toEqual({
       status: "ready",
@@ -477,6 +492,7 @@ describe("prepareOfflineAssets", () => {
     await expect(decks.loadPreconDeckMap()).resolves.toEqual({
       ...precons,
       Goblins_DD1: { ...precons.Goblins_DD1, product: "Elves vs. Goblins" },
+      WoodlandWarriors_DDU: { ...precons.WoodlandWarriors_DDU, product: "Elves vs. Inventors" },
     });
     const catalog = await catalogService.buildDeckCatalog();
 
